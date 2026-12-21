@@ -19,6 +19,7 @@ ELFファイルを入力として，それを様々な手法で難読化するCL
 > - 関数名暗号化: `res_encrypt`
 > - シンボル名スワップ: `res_swap_symbol`
 > - GOT overwrite: `res_got`
+> - リロケーション隠蔽: `res_reloc_hide`
 
 # 目次
 
@@ -32,6 +33,7 @@ ELFファイルを入力として，それを様々な手法で難読化するCL
   - [関数名を難読化する](#関数名を難読化する)
   - [シンボル名をスワップする](#シンボル名をスワップする)
   - [GOT overwrite](#got-overwrite)
+  - [Relocation hiding](#relocation-hiding)
 - [ディレクトリに対して再帰的に難読化を適用する](#ディレクトリに対して再帰的に難読化を適用する)
 - [テスト](#テスト)
 
@@ -62,6 +64,7 @@ Options:
       --swap-symbol                    swap two symbol names in the .symtab
       --swap-symbol-a <SWAP_SYMBOL_A>  first symbol name to swap [default: ]
       --swap-symbol-b <SWAP_SYMBOL_B>  second symbol name to swap [default: ]
+      --reloc-hide                     blank relocated pointers on disk (restored by the loader at runtime)
   -h, --help                           Print help
   -V, --version                        Print version
 ```
@@ -323,6 +326,43 @@ $ objdump -d bin/res_got
 $ ./bin/res_got
 secret function called
 ```
+
+## Relocation hiding
+
+動的ローダー（`ld.so`）をバイナリ自身のポインタの復号器として利用する難読化です．
+
+`ld.so`がロード時に書き込む本来の値はリロケーションエントリ（RELA形式の`r_addend`，あるいは`GLOB_DAT`が解決するシンボル）の側にのみ保持されています．この手法はディスク上のイメージにおける書き込み先のバイト列を0埋めします．RELA形式のリロケーションはaddendを明示的に持つため，ローダーは書き込み先の元バイトを読みません（実行前に再計算して書き込みます）．したがって挙動は一切変わりませんが，静的に見ると`.init_array` / `.fini_array`のエントリや再配置されるデータポインタ，GOTのデータスロットはすべて0になり，リロケーションをエミュレートしない解析ツールからはポインタを辿れなくなります．
+
+この手法は0埋めしても安全なリロケーション型のみを対象とします（`R_X86_64_RELATIVE`，`R_X86_64_GLOB_DAT`，`R_X86_64_64`）．PIEバイナリでは本来の値が`R_X86_64_RELATIVE`のエントリとしてディスク上に格納されているため，最も効果が大きくなります．
+
+```
+$ cattleya -i bin/test_64bit --reloc-hide -o bin/res_reloc_hide
+start obfuscating bin/test_64bit...
+relocation hiding success (8 pointers blanked)
+
+$ ./bin/res_reloc_hide        # 動作は維持
+fac(1)=1
+fib(1)=1
+...
+```
+
+`.init_array`内のコンストラクタへのポインタは元のバイナリには存在しますが，難読化後のバイナリでは 0 埋めされています．一方でリロケーション（とその addend）は残っているため，ローダーが実行時に値を復元します：
+
+```
+$ readelf -x .init_array bin/test_64bit
+Hex dump of section '.init_array':
+  0x00003db8 40110000 00000000                   @.......
+
+$ readelf -x .init_array bin/res_reloc_hide
+Hex dump of section '.init_array':
+  0x00003db8 00000000 00000000                   ........
+
+$ readelf -r bin/res_reloc_hide | grep RELATIVE
+000000003db8  000000000008 R_X86_64_RELATIVE                    1140
+...
+```
+
+この手法は64bit（RELA形式）のバイナリを対象とします．
 
 # ディレクトリに対して再帰的に難読化を適用する
 

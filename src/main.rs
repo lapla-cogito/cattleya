@@ -79,6 +79,12 @@ struct Args {
     swap_symbol_a: String,
     #[arg(long, help = "second symbol name to swap", default_value = "")]
     swap_symbol_b: String,
+    #[arg(
+        long,
+        help = "blank relocated pointers on disk (restored by the loader at runtime)",
+        default_value = "false"
+    )]
+    reloc_hide: bool,
 }
 
 fn main() -> Result<()> {
@@ -212,6 +218,12 @@ fn exec_obfus(input_path: &str, output_path: &str, args: &Args) -> Result<()> {
         match obfuscator.encrypt_function_name(&args.encrypt_f, &args.encrypt_key) {
             Ok(_) => println!("encrypt function name success"),
             Err(e) => eprintln!("failed to encrypt function name: {e:?}"),
+        }
+    }
+    if args.reloc_hide {
+        match obfuscator.hide_relocations() {
+            Ok(n) => println!("relocation hiding success ({n} pointers blanked)"),
+            Err(e) => eprintln!("failed to hide relocations: {e:?}"),
         }
     }
 
@@ -586,5 +598,54 @@ mod tests {
 
         assert_eq!(addr2line(&fac_addr), "factorial_function");
         assert_eq!(addr2line(&fib_addr), "fib");
+    }
+
+    #[test]
+    fn hide_relocations() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // bin/test_64bit is PIE, so its init/fini-array pointers live in
+        // R_X86_64_RELATIVE entries whose on-disk target bytes hold the real
+        // pointer value. The first one (vaddr 0x3db8 -> file offset 0x2db8)
+        // is non-zero before obfuscation.
+        const TARGET_OFF: usize = 0x2db8;
+
+        let before = std::fs::read("bin/test_64bit").unwrap();
+        assert!(
+            before[TARGET_OFF..TARGET_OFF + 8].iter().any(|&b| b != 0),
+            "baseline RELATIVE target expected to be non-zero on disk"
+        );
+
+        let hidden = {
+            let loader = crate::obfus::Obfuscator::open("bin/test_64bit", "bin/res_reloc_hide");
+            let mut obfuscator = loader.unwrap();
+            obfuscator.hide_relocations().unwrap()
+        };
+        assert!(hidden > 0, "expected at least one relocation to be hidden");
+
+        // On disk the pointer is now blank...
+        let after = std::fs::read("bin/res_reloc_hide").unwrap();
+        assert_eq!(
+            &after[TARGET_OFF..TARGET_OFF + 8],
+            &[0u8; 8],
+            "RELATIVE target must be zeroed on disk"
+        );
+
+        // ...but the loader restores it, so the program behaves identically.
+        {
+            let metadata = std::fs::metadata("bin/res_reloc_hide").unwrap();
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions("bin/res_reloc_hide", permissions).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let want = std::process::Command::new("./bin/test_64bit")
+            .output()
+            .expect("failed to execute test_64bit");
+        let got = std::process::Command::new("./bin/res_reloc_hide")
+            .output()
+            .expect("failed to execute res_reloc_hide");
+        assert_eq!(got.stdout, want.stdout);
+        assert!(got.status.success());
     }
 }
