@@ -16,6 +16,7 @@ ELF obfuscator written in Rust
   - [Function name encryption](#function-name-encryption)
   - [Symbol name swap obfuscation](#symbol-name-swap)
   - [GOT overwrite obfuscation](#got-overwrite)
+  - [Relocation hiding obfuscation](#relocation-hiding)
 - [Test](#test)
 
 # How to use
@@ -45,6 +46,7 @@ Options:
       --swap-symbol                    swap two symbol names in the .symtab
       --swap-symbol-a <SWAP_SYMBOL_A>  first symbol name to swap [default: ]
       --swap-symbol-b <SWAP_SYMBOL_B>  second symbol name to swap [default: ]
+      --reloc-hide                     blank relocated pointers on disk (restored by the loader at runtime)
   -h, --help                           Print help
   -V, --version                        Print version
 ```
@@ -293,6 +295,43 @@ $ objdump -d bin/res_got
   4011fe:       c3                      ret
 ...
 ```
+
+## Relocation hiding
+
+Turns the dynamic loader into the decoder for the binary's own pointers.
+
+The real values that `ld.so` writes at load time are kept only in the relocation entries (the RELA `r_addend`, or the symbol a `GLOB_DAT` resolves to). This method blanks the target bytes in the on-disk image. Because RELA relocations carry an explicit addend, the loader never reads those target bytes. It recomputes and writes them before the program runs, so behaviour is identical. Statically, however, `.init_array` / `.fini_array` entries, relocated data pointers and GOT data slots now read as zero, so a tool that does not emulate relocations cannot follow them.
+
+Only relocation types that are safe to blank are touched (`R_X86_64_RELATIVE`, `R_X86_64_GLOB_DAT` and `R_X86_64_64`). PIE binaries benefit most, because their pointers are stored as `R_X86_64_RELATIVE` entries whose on-disk bytes hold the real value.
+
+```
+$ cattleya -i bin/test_64bit --reloc-hide -o bin/res_reloc_hide
+start obfuscating bin/test_64bit...
+relocation hiding success (8 pointers blanked)
+
+$ ./bin/res_reloc_hide        # runs exactly as before
+fac(1)=1
+fib(1)=1
+...
+```
+
+The constructor pointer in `.init_array` is present in the original but blanked in the obfuscated binary, while the relocation (and its addend) survives, so the loader restores the value at runtime:
+
+```
+$ readelf -x .init_array bin/test_64bit
+Hex dump of section '.init_array':
+  0x00003db8 40110000 00000000                   @.......
+
+$ readelf -x .init_array bin/res_reloc_hide
+Hex dump of section '.init_array':
+  0x00003db8 00000000 00000000                   ........
+
+$ readelf -r bin/res_reloc_hide | grep RELATIVE
+000000003db8  000000000008 R_X86_64_RELATIVE                    1140
+...
+```
+
+This method requires a 64-bit (RELA) binary.
 
 # Recursive option
 

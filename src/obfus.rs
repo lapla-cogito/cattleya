@@ -159,6 +159,48 @@ impl Obfuscator {
         section_addr + virtual_addr - vaddr
     }
 
+    /// Translate a virtual address to a file offset using the PT_LOAD program
+    /// headers (what the kernel/loader actually maps), so it stays correct even
+    /// when section headers are later stripped or falsified.
+    fn vaddr_to_offset(&self, vaddr: u64) -> Option<usize> {
+        const PT_LOAD: u32 = 1;
+        let ph_off = self.elf_hdr.e_phoff as usize;
+        let ph_num = self.elf_hdr.e_phnum as usize;
+        let ph_ent = self.elf_hdr.e_phentsize as usize;
+
+        for i in 0..ph_num {
+            let base = ph_off + i * ph_ent;
+            if ph_ent == 0 || base + ph_ent > self.input.len() {
+                break;
+            }
+            let ph = &self.input[base..base + ph_ent];
+
+            if self.is_64bit() {
+                if u32::from_le_bytes(ph[0..4].try_into().unwrap()) != PT_LOAD {
+                    continue;
+                }
+                let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
+                let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap());
+                let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
+                if vaddr >= p_vaddr && vaddr < p_vaddr + p_filesz {
+                    return Some((p_offset + (vaddr - p_vaddr)) as usize);
+                }
+            } else {
+                if u32::from_le_bytes(ph[0..4].try_into().unwrap()) != PT_LOAD {
+                    continue;
+                }
+                let p_offset = u32::from_le_bytes(ph[4..8].try_into().unwrap()) as u64;
+                let p_vaddr = u32::from_le_bytes(ph[8..12].try_into().unwrap()) as u64;
+                let p_filesz = u32::from_le_bytes(ph[16..20].try_into().unwrap()) as u64;
+                if vaddr >= p_vaddr && vaddr < p_vaddr + p_filesz {
+                    return Some((p_offset + (vaddr - p_vaddr)) as usize);
+                }
+            }
+        }
+
+        None
+    }
+
     // (section_addr, section_size, entry_size, vaddr)
     fn get_section(&self, section: &str) -> crate::error::Result<(usize, usize, usize, usize)> {
         let searched_idx = self.sec_hdr.find(section).unwrap_or(usize::MAX);
@@ -320,6 +362,73 @@ impl Obfuscator {
         }
 
         Err(crate::error::Error::Obfuscation("failed to overwrite GOT"))
+    }
+
+    /// Relocation-driven hiding ("turn the loader into the decoder").
+    ///
+    /// The real pointer values that the dynamic loader writes at load time are
+    /// kept only in the relocation entries (the RELA `r_addend`, or the symbol a
+    /// GLOB_DAT resolves to). Here we blank out the *target* bytes in the on-disk
+    /// image. Because RELA relocations carry an explicit addend, the loader never
+    /// reads those target bytes; it recomputes and writes them before the program
+    /// runs, so behaviour is identical. Statically, however, init_array /
+    /// fini_array entries, relocated data pointers and GOT data slots now read as
+    /// zero: a disassembler that does not emulate relocations cannot follow them.
+    ///
+    /// Only safe relocation types are touched:
+    ///   * `R_X86_64_RELATIVE`  — on-disk bytes hold the real pointer (best target)
+    ///   * `R_X86_64_GLOB_DAT`  — resolved eagerly at startup
+    ///   * `R_X86_64_64`        — absolute, resolved eagerly at startup
+    /// `R_X86_64_JUMP_SLOT` (lazy PLT, where the on-disk bytes are the live PLT
+    /// stub until first call) and `R_X86_64_IRELATIVE` are deliberately skipped.
+    ///
+    /// Returns the number of pointers blanked.
+    pub fn hide_relocations(&mut self) -> crate::error::Result<usize> {
+        if !self.is_64bit() {
+            return Err(crate::error::Error::InvalidOption(
+                "relocation hiding supports only 64-bit (RELA) binaries",
+            ));
+        }
+
+        const R_X86_64_64: u32 = 1;
+        const R_X86_64_GLOB_DAT: u32 = 6;
+        const R_X86_64_RELATIVE: u32 = 8;
+
+        let mut hidden = 0usize;
+
+        for sec in [".rela.dyn", ".rela.plt"] {
+            let (section_addr, section_size, entry_size, _) = match self.get_section(sec) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if entry_size == 0 {
+                continue;
+            }
+
+            for i in 0..section_size / entry_size {
+                let start = section_addr + i * entry_size;
+                let r_offset = u64::from_le_bytes(self.input[start..start + 8].try_into().unwrap());
+                // r_info is 8 bytes; the type is its low 32 bits (first dword in LE).
+                let r_type =
+                    u32::from_le_bytes(self.input[start + 8..start + 12].try_into().unwrap());
+
+                if r_type != R_X86_64_RELATIVE
+                    && r_type != R_X86_64_GLOB_DAT
+                    && r_type != R_X86_64_64
+                {
+                    continue;
+                }
+
+                if let Some(off) = self.vaddr_to_offset(r_offset) {
+                    if off + 8 <= self.output.len() {
+                        self.output[off..off + 8].fill(0);
+                        hidden += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(hidden)
     }
 
     pub fn swap_symbol_names(&mut self, func_a: &str, func_b: &str) -> crate::error::Result<()> {
